@@ -4,3 +4,7 @@
 # Editor / OS
 .DS_Store
 *.swp
+
+# tracer build output
+tracer/*.so
+tracer/*.dylib

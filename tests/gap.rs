@@ -114,6 +114,43 @@ fn rejects_malformed_trace() {
 }
 
 #[test]
+fn ignore_addresses_flag_suppresses_achieved() {
+    let trace = temp_trace(
+        "ignore",
+        "{\"ts\":0,\"op\":\"alloc\",\"id\":1,\"size\":100,\"addr\":0}\n\
+         {\"ts\":1,\"op\":\"alloc\",\"id\":2,\"size\":100,\"addr\":100}\n\
+         {\"ts\":2,\"op\":\"free\",\"id\":1}\n\
+         {\"ts\":3,\"op\":\"free\",\"id\":2}\n",
+    );
+    let (stdout, ok) = run_fraggle(&[trace.to_str().unwrap(), "--ignore-addresses"]);
+    assert!(ok, "stdout:\n{stdout}");
+    assert!(!stdout.contains("achieved:"), "addresses should be ignored:\n{stdout}");
+    assert!(stdout.contains("achievable:"), "floor still reported:\n{stdout}");
+}
+
+#[test]
+fn discontiguous_arenas_auto_ignored() {
+    // Two allocations 4 GiB apart in address space (like separate malloc
+    // arenas). The naive footprint would be ~4 GiB of gap; fraggle must detect
+    // this and report the floor instead of a garbage achieved figure.
+    let trace = temp_trace(
+        "arenas",
+        "{\"ts\":0,\"op\":\"alloc\",\"id\":1,\"size\":100,\"addr\":0}\n\
+         {\"ts\":1,\"op\":\"alloc\",\"id\":2,\"size\":100,\"addr\":4294967296}\n\
+         {\"ts\":2,\"op\":\"free\",\"id\":1}\n\
+         {\"ts\":3,\"op\":\"free\",\"id\":2}\n",
+    );
+    let (stdout, ok) = run_fraggle(&[trace.to_str().unwrap()]);
+    assert!(ok, "stdout:\n{stdout}");
+    assert!(
+        !stdout.contains("achieved:"),
+        "discontiguous addresses should be auto-ignored, not reported as achieved:\n{stdout}"
+    );
+    // A 4 GiB "achieved" would be the bug we are guarding against.
+    assert!(!stdout.contains("GiB"), "garbage GiB footprint leaked:\n{stdout}");
+}
+
+#[test]
 fn handles_id_reuse() {
     // id 1 reused after free -> two distinct episodes/lifetimes. Both size 50,
     // non-overlapping in time, so achievable == 50 (they share offset 0).

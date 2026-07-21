@@ -155,16 +155,72 @@ pub fn parse_jsonl<R: BufRead>(reader: R) -> Result<Trace, String> {
     Ok(trace)
 }
 
-/// The footprint a real allocator ACHIEVED, if the trace carried addresses:
-/// the peak of `addr + size` over all placed objects. `None` if no addresses.
+/// The footprint a real allocator ACHIEVED, if the trace carried addresses.
+///
+/// Addresses are **rebased** to the lowest observed address before measuring:
+/// footprint = peak of `(addr - base) + size`. This is essential because a
+/// malloc tracer records raw heap pointers (e.g. 0x1_0080_0000), whose absolute
+/// value is meaningless -- only the layout relative to the heap's low-water mark
+/// matters. `None` if the trace carried no addresses.
+///
+/// This is an approximation of the true achieved footprint: the real heap may
+/// span discontiguous regions (multiple mmap arenas), in which case peak minus
+/// base overstates the reserved bytes. It is exact for a single contiguous arena
+/// (the common case for the region-style allocators fraggle targets, and for
+/// device-memory allocators like Neuron's).
 pub fn achieved_footprint(trace: &Trace) -> Option<u64> {
+    let base = trace
+        .episodes
+        .iter()
+        .filter_map(|ep| ep.achieved_addr)
+        .min()?;
     let mut peak = 0u64;
-    let mut seen = false;
     for ep in &trace.episodes {
         if let Some(addr) = ep.achieved_addr {
-            peak = peak.max(addr + ep.size);
-            seen = true;
+            // addr >= base by construction of `base`.
+            peak = peak.max((addr - base) + ep.size);
         }
     }
-    seen.then_some(peak)
+    Some(peak)
+}
+
+/// Fraction of the addressed span that is *not* covered by any object -- i.e.
+/// how much of `[min_addr, max_addr+size)` falls in gaps between allocations.
+///
+/// A raw malloc trace records pointers scattered across several discontiguous
+/// arenas (small vs. large size classes, separate mmap regions), so the naive
+/// `peak - base` footprint is dominated by inter-arena gaps and is meaningless.
+/// A genuinely address-resolved trace (from a single contiguous region, e.g. a
+/// device-memory allocator) has near-zero gap coverage. fraggle uses this to
+/// decide whether to trust the `addr` fields. Returns `None` if no addresses.
+pub fn address_gap_fraction(trace: &Trace) -> Option<f64> {
+    // Collect [addr, addr+size) intervals, sort, and sum covered bytes.
+    let mut ivals: Vec<(u64, u64)> = trace
+        .episodes
+        .iter()
+        .filter_map(|ep| ep.achieved_addr.map(|a| (a, a + ep.size)))
+        .collect();
+    if ivals.is_empty() {
+        return None;
+    }
+    ivals.sort_unstable();
+    let span_lo = ivals.first().unwrap().0;
+    let span_hi = ivals.iter().map(|&(_, hi)| hi).max().unwrap();
+    let span = span_hi.saturating_sub(span_lo);
+    if span == 0 {
+        return Some(0.0);
+    }
+    // Union of covered bytes (merge overlapping/adjacent intervals).
+    let mut covered: u64 = 0;
+    let mut cur = ivals[0];
+    for &(lo, hi) in &ivals[1..] {
+        if lo <= cur.1 {
+            cur.1 = cur.1.max(hi);
+        } else {
+            covered += cur.1 - cur.0;
+            cur = (lo, hi);
+        }
+    }
+    covered += cur.1 - cur.0;
+    Some(1.0 - covered as f64 / span as f64)
 }

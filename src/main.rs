@@ -67,6 +67,7 @@ struct Args {
     start: ByteSteps,
     max_lives: u32,
     emit_resolved: Option<String>,
+    ignore_addresses: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -78,6 +79,7 @@ fn parse_args() -> Result<Args, String> {
         max_lives: 1,
         start: 0,
         emit_resolved: None,
+        ignore_addresses: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -90,6 +92,7 @@ fn parse_args() -> Result<Args, String> {
             "-f" | "--max-frag" => a.max_frag = want("-f")?.parse().map_err(|_| "bad -f")?,
             "--start" => a.start = want("--start")?.parse().map_err(|_| "bad --start")?,
             "--emit-resolved" => a.emit_resolved = Some(want("--emit-resolved")?),
+            "--ignore-addresses" => a.ignore_addresses = true,
             "-h" | "--help" => return Err("help".into()),
             other if other.starts_with('-') && other != "-" => {
                 return Err(format!("unknown flag {other}"));
@@ -109,10 +112,13 @@ fn parse_args() -> Result<Args, String> {
 fn usage() {
     eprintln!(
         "usage: fraggle TRACE.jsonl [-l ITERS] [-f MAXFRAG] [--start ADDR]\n\
-         \x20                          [--emit-resolved OUT.jsonl]\n\
+         \x20                          [--ignore-addresses] [--emit-resolved OUT.jsonl]\n\
          \x20 reads '-' as stdin. Reports achieved vs achievable fragmentation.\n\
          \x20 -l ITERS      box-unbox-place iterations (default 1; more rarely helps)\n\
          \x20 -f MAXFRAG    early-stop makespan/load ratio (default 1.0)\n\
+         \x20 --ignore-addresses   ignore any addr fields; report achievable floor only\n\
+         \x20                      (use for raw malloc traces: heap pointers span\n\
+         \x20                       discontiguous arenas and are not a real footprint)\n\
          \x20 --emit-resolved OUT   write an address-resolved trace for fragmetrics"
     );
 }
@@ -193,9 +199,31 @@ fn run() -> Result<(), String> {
     };
     let achievable = makespan as u64;
 
-    // --- Extract per-episode offsets from the placement registry. ---
-    // registry: HashMap<u32 job id, Rc<PlacedJob>>; offset is a Cell<ByteSteps>.
-    let achieved = trace::achieved_footprint(&trace);
+    // --- Decide whether the trace's addresses describe a real footprint. ---
+    // Raw malloc traces scatter pointers across discontiguous arenas, so their
+    // naive footprint is dominated by inter-arena gaps and is not meaningful.
+    // Honor an explicit --ignore-addresses, and otherwise auto-detect: if more
+    // than 50% of the addressed span is gaps, treat the trace as address-free
+    // and warn, rather than report a garbage "achieved" figure.
+    let achieved = if args.ignore_addresses {
+        None
+    } else {
+        match trace::address_gap_fraction(&trace) {
+            Some(gap) if gap > 0.5 => {
+                eprintln!(
+                    "warning: addresses span discontiguous regions ({:.0}% of the \n\
+                     addressed range is gaps between arenas), so they do not describe a\n\
+                     single contiguous footprint. Ignoring them and reporting the\n\
+                     achievable floor only. Pass --ignore-addresses to silence this, or\n\
+                     replay the request stream through a reference allocator for a\n\
+                     meaningful 'achieved' figure.",
+                    gap * 100.0
+                );
+                None
+            }
+            _ => trace::achieved_footprint(&trace),
+        }
+    };
 
     // --- Report (stdout). ---
     let out = std::io::stdout();

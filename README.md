@@ -32,6 +32,32 @@ cargo build --release      # fetches and builds the pinned coreba solver
 The binary is `target/release/fraggle`. Requires a Rust toolchain (edition 2021,
 rustc ≥ 1.82) and network access on the first build to fetch `coreba`.
 
+## Capturing a trace
+
+fraggle ships a zero-dependency malloc tracer in [`tracer/`](tracer). It builds
+out of the box and interposes on a program's allocator to record a JSONL trace:
+
+```bash
+cd tracer && make                         # -> libfragtrace.{so,dylib}
+
+# Linux
+FRAGTRACE_OUT=app.jsonl LD_PRELOAD=./tracer/libfragtrace.so ./your_app
+# macOS
+FRAGTRACE_OUT=app.jsonl DYLD_INSERT_LIBRARIES=./tracer/libfragtrace.dylib ./your_app
+
+fraggle app.jsonl                         # measure the gap
+```
+
+The tracer records the *request stream* (every `malloc`/`calloc`/`realloc`/
+`posix_memalign`/`free`), which is exactly what fraggle needs to compute the
+achievable footprint. It writes raw heap pointers in the `addr` field, but those
+scatter across discontiguous allocator arenas and do **not** describe a single
+contiguous footprint — so fraggle auto-detects this and reports the achievable
+floor only (the real allocator's own footprint isn't recoverable from the
+request stream; use its internal stats, e.g. `mi_stats_print` / jemalloc
+`stats.*`, for that). The malloc tracer's value is capturing a realistic
+workload to ask *"how small could this have been?"*.
+
 ## Measuring the fragmentation gap from traces
 
 The reason to run an *offline* solver on a *real* workload is to learn how much
@@ -134,6 +160,9 @@ src/
   trace.rs     JSONL parser, episode recovery, achieved-footprint extraction
 tests/
   gap.rs       end-to-end gap-measurement tests against the real solver
+tracer/
+  fragtrace.c  zero-dependency malloc-interposition tracer (LD_PRELOAD/DYLD)
+  Makefile     `make` builds the shared lib; `make test` runs a smoke test
 ```
 
 > **On the solver.** fraggle deliberately does not reimplement the boxing
