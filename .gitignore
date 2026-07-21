@@ -6,5 +6,6 @@
 *.swp
 
 # tracer build output
+tracer/build/
 tracer/*.so
 tracer/*.dylib
