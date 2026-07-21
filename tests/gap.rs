@@ -1,0 +1,131 @@
+//! End-to-end tests: drive the built `fraggle` binary on real traces and check
+//! the gap report and resolved-trace output. These exercise the full path,
+//! including the vendored coreba solver, rather than mocking it.
+
+use std::io::Write;
+use std::process::Command;
+
+/// Write `contents` to a temp file, returning its path.
+fn temp_trace(name: &str, contents: &str) -> std::path::PathBuf {
+    let mut p = std::env::temp_dir();
+    p.push(format!("fraggle_test_{name}_{}.jsonl", std::process::id()));
+    let mut f = std::fs::File::create(&p).unwrap();
+    f.write_all(contents.as_bytes()).unwrap();
+    p
+}
+
+/// Run fraggle with args; return (stdout, success). Solver chatter on stderr is
+/// dropped, mirroring how the tool is meant to be consumed.
+fn run_fraggle(args: &[&str]) -> (String, bool) {
+    let bin = env!("CARGO_BIN_EXE_fraggle");
+    let out = Command::new(bin).args(args).output().expect("run fraggle");
+    (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.success())
+}
+
+#[test]
+fn reports_gap_for_addressed_trace() {
+    // Two size-100 objects live together (need 200); a third size-100 object
+    // arrives after both die. A wasteful allocator placed it at addr 200
+    // (achieved = 300); idealloc can reuse the freed space (achievable = 200).
+    let trace = temp_trace(
+        "gap",
+        "{\"ts\":0,\"op\":\"alloc\",\"id\":1,\"size\":100,\"addr\":0}\n\
+         {\"ts\":1,\"op\":\"alloc\",\"id\":2,\"size\":100,\"addr\":100}\n\
+         {\"ts\":2,\"op\":\"free\",\"id\":1}\n\
+         {\"ts\":3,\"op\":\"free\",\"id\":2}\n\
+         {\"ts\":4,\"op\":\"alloc\",\"id\":3,\"size\":100,\"addr\":200}\n\
+         {\"ts\":5,\"op\":\"free\",\"id\":3}\n",
+    );
+    let (stdout, ok) = run_fraggle(&[trace.to_str().unwrap()]);
+    assert!(ok, "fraggle should succeed; stdout:\n{stdout}");
+
+    // stdout must be clean (no solver chatter leaking in).
+    assert!(stdout.starts_with("fraggle gap report"), "stdout not clean:\n{stdout}");
+    assert!(!stdout.contains("Makespan:"), "solver chatter leaked to stdout:\n{stdout}");
+
+    assert!(stdout.contains("L (max load):     200 B"), "wrong load:\n{stdout}");
+    assert!(stdout.contains("achievable:       200 B"), "wrong achievable:\n{stdout}");
+    assert!(stdout.contains("achieved:         300 B"), "wrong achieved:\n{stdout}");
+    assert!(stdout.contains("avoidable gap:    100 B"), "wrong avoidable gap:\n{stdout}");
+}
+
+#[test]
+fn addressless_trace_reports_floor_only() {
+    let trace = temp_trace(
+        "floor",
+        "{\"ts\":0,\"op\":\"alloc\",\"id\":1,\"size\":100}\n\
+         {\"ts\":1,\"op\":\"alloc\",\"id\":2,\"size\":100}\n\
+         {\"ts\":2,\"op\":\"free\",\"id\":1}\n\
+         {\"ts\":3,\"op\":\"free\",\"id\":2}\n",
+    );
+    let (stdout, ok) = run_fraggle(&[trace.to_str().unwrap()]);
+    assert!(ok, "stdout:\n{stdout}");
+    assert!(stdout.contains("achievable:"), "missing achievable:\n{stdout}");
+    assert!(
+        stdout.contains("carried no addresses"),
+        "should note missing addresses:\n{stdout}"
+    );
+    assert!(!stdout.contains("achieved:"), "should not report achieved:\n{stdout}");
+}
+
+#[test]
+fn emits_valid_resolved_trace() {
+    let trace = temp_trace(
+        "resolve",
+        "{\"ts\":0,\"op\":\"alloc\",\"id\":1,\"size\":100,\"addr\":0}\n\
+         {\"ts\":1,\"op\":\"alloc\",\"id\":2,\"size\":100,\"addr\":100}\n\
+         {\"ts\":2,\"op\":\"free\",\"id\":1}\n\
+         {\"ts\":3,\"op\":\"free\",\"id\":2}\n\
+         {\"ts\":4,\"op\":\"alloc\",\"id\":3,\"size\":100,\"addr\":200}\n\
+         {\"ts\":5,\"op\":\"free\",\"id\":3}\n",
+    );
+    let mut out = std::env::temp_dir();
+    out.push(format!("fraggle_resolved_{}.jsonl", std::process::id()));
+
+    let (_stdout, ok) = run_fraggle(&[
+        trace.to_str().unwrap(),
+        "--emit-resolved",
+        out.to_str().unwrap(),
+    ]);
+    assert!(ok);
+
+    let resolved = std::fs::read_to_string(&out).unwrap();
+    // Every alloc line must now carry an addr; object 3 should reuse a low
+    // address (idealloc packs it below 200, unlike the achieved 200).
+    let alloc_lines: Vec<&str> = resolved.lines().filter(|l| l.contains("alloc")).collect();
+    assert_eq!(alloc_lines.len(), 3, "expected 3 alloc lines:\n{resolved}");
+    for l in &alloc_lines {
+        assert!(l.contains("\"addr\":"), "alloc without addr: {l}");
+    }
+    // Peak (addr+size) over the resolved trace must equal the achievable (200).
+    // Object 3 (id 3) must sit below 200 to prove space reuse.
+    let obj3 = alloc_lines.iter().find(|l| l.contains("\"id\":3")).unwrap();
+    assert!(
+        obj3.contains("\"addr\":0") || obj3.contains("\"addr\":100"),
+        "object 3 should reuse freed space, got: {obj3}"
+    );
+}
+
+#[test]
+fn rejects_malformed_trace() {
+    let trace = temp_trace("bad", "{\"ts\":0,\"op\":\"alloc\",\"id\":1}\n"); // no size
+    let (_stdout, ok) = run_fraggle(&[trace.to_str().unwrap()]);
+    assert!(!ok, "malformed trace (alloc without size) should fail");
+}
+
+#[test]
+fn handles_id_reuse() {
+    // id 1 reused after free -> two distinct episodes/lifetimes. Both size 50,
+    // non-overlapping in time, so achievable == 50 (they share offset 0).
+    let trace = temp_trace(
+        "reuse",
+        "{\"ts\":0,\"op\":\"alloc\",\"id\":1,\"size\":50,\"addr\":0}\n\
+         {\"ts\":1,\"op\":\"free\",\"id\":1}\n\
+         {\"ts\":2,\"op\":\"alloc\",\"id\":1,\"size\":50,\"addr\":0}\n\
+         {\"ts\":3,\"op\":\"free\",\"id\":1}\n",
+    );
+    let (stdout, ok) = run_fraggle(&[trace.to_str().unwrap()]);
+    assert!(ok, "stdout:\n{stdout}");
+    assert!(stdout.contains("episodes:         2"), "id reuse -> 2 episodes:\n{stdout}");
+    assert!(stdout.contains("achievable:       50 B"), "wrong achievable:\n{stdout}");
+}

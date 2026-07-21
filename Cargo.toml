@@ -1,0 +1,24 @@
+[package]
+name = "fraggle"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82.0"
+license = "Apache-2.0"
+description = "Measure the memory-fragmentation gap: what a real allocator achieved vs. the optimal achievable static non-moving placement."
+repository = "https://github.com/emeryberger/fraggle"
+
+[[bin]]
+name = "fraggle"
+path = "src/main.rs"
+
+[dependencies]
+# The authoritative idealloc solver (Lamprakos et al., arXiv:2504.04874),
+# vendored as a git dependency and pinned for reproducibility. fraggle calls
+# coreba::algo::idealloc() directly -- no CSV round-trip, no subprocess.
+coreba = { git = "https://github.com/cappadokes/idealloc", rev = "3b7eb67f234905ebccb90e252b220189770c9dcb" }
+# For redirecting the solver's stdout chatter to stderr (fd dup2).
+libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1

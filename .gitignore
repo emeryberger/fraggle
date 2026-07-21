@@ -1,20 +1,6 @@
-# Build output
-/build/
-build/
-*.o
-*.a
-*.so
-*.dylib
-
-# CMake
-CMakeCache.txt
-CMakeFiles/
-cmake_install.cmake
-CTestTestfile.cmake
-Testing/
+# Rust build output
+/target/
 
 # Editor / OS
 .DS_Store
 *.swp
-compile_commands.json
-.cache/

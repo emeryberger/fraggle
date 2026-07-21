@@ -1,0 +1,321 @@
+//! fraggle -- measure the gap between ACHIEVED and ACHIEVABLE fragmentation for
+//! an allocation trace.
+//!
+//! Given a trace (fragmetrics JSONL schema) it reports, in bytes:
+//!
+//!   L (max load)          theoretical floor -- peak of concurrently-live bytes.
+//!   achievable (idealloc) smallest footprint reachable WITHOUT moving any
+//!                         buffer -- the honest target for a non-moving allocator.
+//!   achieved (trace)      what the real allocator reserved, if the trace carried
+//!                         addresses.
+//!
+//! and the two gaps that matter:
+//!
+//!   unavoidable = achievable - L         (fragmentation intrinsic to workload)
+//!   avoidable   = achieved - achievable  (what a better static plan would save)
+//!
+//! The achievable figure is produced by the authors' reference idealloc solver
+//! (the `coreba` crate), called directly.
+
+mod trace;
+
+use std::fs::File;
+use std::io::{BufReader, Write};
+use std::process::ExitCode;
+
+use coreba::{ByteSteps, Job};
+
+/// RAII guard that redirects the process's stdout (fd 1) to stderr (fd 2) for
+/// its lifetime, restoring the original stdout on drop. Used to keep coreba's
+/// progress prints off fraggle's machine-readable stdout report. Flushes Rust's
+/// own stdout first so no buffered fraggle output is misrouted.
+struct StdoutToStderr {
+    saved_stdout: i32,
+}
+
+impl StdoutToStderr {
+    fn new() -> Self {
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        // SAFETY: dup/dup2 on the standard descriptors; failures are tolerated
+        // (worst case the chatter stays on stdout, never a crash).
+        unsafe {
+            let saved = libc::dup(1);
+            libc::dup2(2, 1);
+            StdoutToStderr { saved_stdout: saved }
+        }
+    }
+}
+
+impl Drop for StdoutToStderr {
+    fn drop(&mut self) {
+        // SAFETY: restore fd 1 from the saved copy, then close the copy.
+        unsafe {
+            libc::fflush(std::ptr::null_mut()); // flush C-side stdio (coreba)
+            if self.saved_stdout >= 0 {
+                libc::dup2(self.saved_stdout, 1);
+                libc::close(self.saved_stdout);
+            }
+        }
+    }
+}
+
+/// Parsed command line.
+struct Args {
+    trace_path: String,
+    max_frag: f64,
+    start: ByteSteps,
+    max_lives: u32,
+    emit_resolved: Option<String>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        trace_path: String::new(),
+        max_frag: 1.0,
+        // One iteration: extra iterations rarely improve the gap, so a single
+        // box-unbox-place pass is the right cost/quality point (see README).
+        max_lives: 1,
+        start: 0,
+        emit_resolved: None,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut want = |what: &str| {
+            args.next()
+                .ok_or_else(|| format!("missing value for {what}"))
+        };
+        match arg.as_str() {
+            "-l" | "--max-lives" => a.max_lives = want("-l")?.parse().map_err(|_| "bad -l")?,
+            "-f" | "--max-frag" => a.max_frag = want("-f")?.parse().map_err(|_| "bad -f")?,
+            "--start" => a.start = want("--start")?.parse().map_err(|_| "bad --start")?,
+            "--emit-resolved" => a.emit_resolved = Some(want("--emit-resolved")?),
+            "-h" | "--help" => return Err("help".into()),
+            other if other.starts_with('-') && other != "-" => {
+                return Err(format!("unknown flag {other}"));
+            }
+            other => a.trace_path = other.to_string(),
+        }
+    }
+    if a.trace_path.is_empty() {
+        return Err("no trace path given".into());
+    }
+    if a.max_frag < 1.0 {
+        return Err("--max-frag must be >= 1.0".into());
+    }
+    Ok(a)
+}
+
+fn usage() {
+    eprintln!(
+        "usage: fraggle TRACE.jsonl [-l ITERS] [-f MAXFRAG] [--start ADDR]\n\
+         \x20                          [--emit-resolved OUT.jsonl]\n\
+         \x20 reads '-' as stdin. Reports achieved vs achievable fragmentation.\n\
+         \x20 -l ITERS      box-unbox-place iterations (default 1; more rarely helps)\n\
+         \x20 -f MAXFRAG    early-stop makespan/load ratio (default 1.0)\n\
+         \x20 --emit-resolved OUT   write an address-resolved trace for fragmetrics"
+    );
+}
+
+fn human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let v = bytes as f64;
+    if v >= KIB * KIB * KIB {
+        format!("{:.2} GiB", v / (KIB * KIB * KIB))
+    } else if v >= KIB * KIB {
+        format!("{:.2} MiB", v / (KIB * KIB))
+    } else if v >= KIB {
+        format!("{:.2} KiB", v / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn pct(num: u64, den: u64) -> f64 {
+    if den == 0 {
+        0.0
+    } else {
+        100.0 * num as f64 / den as f64
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+
+    // --- Ingest ---
+    let trace = if args.trace_path == "-" {
+        trace::parse_jsonl(BufReader::new(std::io::stdin().lock()))?
+    } else {
+        let f = File::open(&args.trace_path)
+            .map_err(|e| format!("cannot open {}: {e}", args.trace_path))?;
+        trace::parse_jsonl(BufReader::new(f))?
+    };
+
+    if trace.episodes.is_empty() {
+        return Err("trace has no allocation episodes".into());
+    }
+
+    // --- Build the solver's JobSet directly from episodes. ---
+    // The JSONL schema is start-inclusive / end-exclusive (an object is live at
+    // its alloc instant, not at its free instant). coreba is fully exclusive
+    // ("memory is not live at the extremes"), so shift birth left by one. Guard
+    // against zero-length lifetimes so every job satisfies birth < death.
+    let jobs: Vec<Job> = trace
+        .episodes
+        .iter()
+        .map(|ep| {
+            let birth = ep.alloc_ts - 1;
+            let mut death = ep.free_ts;
+            if death <= birth + 1 {
+                death = birth + 2;
+            }
+            let mut j = Job::new();
+            j.size = ep.size as ByteSteps;
+            j.req_size = ep.size as ByteSteps;
+            j.birth = birth.max(0) as ByteSteps;
+            j.death = death.max(1) as ByteSteps;
+            j.id = ep.job_id;
+            j
+        })
+        .collect();
+
+    let job_set = coreba::jobset::init(jobs).map_err(|e| format!("invalid jobs: {e:?}"))?;
+
+    // --- Solve. coreba::idealloc prints progress to the process's stdout,
+    // which would pollute fraggle's machine-readable report. Redirect fd 1 to
+    // fd 2 (stderr) for the duration of the call so the solver's chatter lands
+    // on stderr and stdout carries only our report. ---
+    let load = coreba::get_load(&job_set) as u64;
+
+    let (registry, makespan) = {
+        let _guard = StdoutToStderr::new();
+        coreba::algo::idealloc(job_set, args.max_frag, args.start, args.max_lives)
+    };
+    let achievable = makespan as u64;
+
+    // --- Extract per-episode offsets from the placement registry. ---
+    // registry: HashMap<u32 job id, Rc<PlacedJob>>; offset is a Cell<ByteSteps>.
+    let achieved = trace::achieved_footprint(&trace);
+
+    // --- Report (stdout). ---
+    let out = std::io::stdout();
+    let mut o = out.lock();
+    let _ = writeln!(o, "fraggle gap report");
+    let _ = writeln!(
+        o,
+        "  trace:            {}",
+        if args.trace_path == "-" {
+            "<stdin>"
+        } else {
+            &args.trace_path
+        }
+    );
+    let _ = writeln!(o, "  episodes:         {}", trace.episodes.len());
+    let _ = writeln!(o);
+    let _ = writeln!(
+        o,
+        "  L (max load):     {:<14}  theoretical floor",
+        human(load)
+    );
+    let _ = writeln!(
+        o,
+        "  achievable:       {:<14}  idealloc, non-moving   (frag {:.2}% over L)",
+        human(achievable),
+        pct(achievable.saturating_sub(load), load)
+    );
+    if let Some(ach) = achieved {
+        let _ = writeln!(
+            o,
+            "  achieved:         {:<14}  real allocator         (frag {:.2}% over L)",
+            human(ach),
+            pct(ach.saturating_sub(load), load)
+        );
+        let _ = writeln!(o);
+        let unavoidable = achievable.saturating_sub(load);
+        let avoidable = ach.saturating_sub(achievable);
+        let _ = writeln!(
+            o,
+            "  unavoidable gap:  {:<14}  (achievable - L)      intrinsic to workload",
+            human(unavoidable)
+        );
+        let _ = writeln!(
+            o,
+            "  avoidable gap:    {:<14}  (achieved - achievable)  a better plan would save this",
+            human(avoidable)
+        );
+        if ach > 0 {
+            let _ = writeln!(
+                o,
+                "  headroom:         {:.2}% of achieved footprint is avoidable",
+                pct(avoidable, ach)
+            );
+        }
+    } else {
+        let _ = writeln!(o);
+        let _ = writeln!(
+            o,
+            "  (trace carried no addresses -- achieved footprint unknown;\n   \
+             report shows the achievable floor only. Replay the emitted\n   \
+             resolved trace through your real allocator to get 'achieved'.)"
+        );
+    }
+
+    // --- Emit address-resolved trace for the fragmetrics pipeline. ---
+    if let Some(path) = args.emit_resolved {
+        emit_resolved(&trace, &registry, args.start, &path)?;
+        eprintln!("wrote address-resolved trace to {path}");
+    }
+    Ok(())
+}
+
+/// Re-emit the trace with idealloc's offsets baked into each alloc's `addr`.
+fn emit_resolved(
+    trace: &trace::Trace,
+    registry: &coreba::PlacedJobRegistry,
+    start: ByteSteps,
+    path: &str,
+) -> Result<(), String> {
+    // Reconstruct the event stream (alloc + free per episode) in ts order,
+    // frees before allocs at the same instant.
+    let mut evs: Vec<(i64, bool, usize)> = Vec::with_capacity(trace.episodes.len() * 2);
+    for (idx, ep) in trace.episodes.iter().enumerate() {
+        evs.push((ep.alloc_ts, false, idx));
+        evs.push((ep.free_ts, true, idx));
+    }
+    evs.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+
+    let f = File::create(path).map_err(|e| format!("cannot write {path}: {e}"))?;
+    let mut w = std::io::BufWriter::new(f);
+    for (ts, is_free, idx) in evs {
+        let ep = &trace.episodes[idx];
+        if is_free {
+            let _ = writeln!(w, "{{\"ts\":{ts},\"op\":\"free\",\"id\":{}}}", ep.trace_id);
+        } else {
+            let addr = registry
+                .get(&ep.job_id)
+                .map(|pj| pj.offset.get())
+                .unwrap_or(start);
+            let _ = writeln!(
+                w,
+                "{{\"ts\":{ts},\"op\":\"alloc\",\"id\":{},\"size\":{},\"addr\":{addr}}}",
+                ep.trace_id, ep.size
+            );
+        }
+    }
+    w.flush().map_err(|e| format!("flush {path}: {e}"))?;
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e == "help" => {
+            usage();
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("fraggle: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
