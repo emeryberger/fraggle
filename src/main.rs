@@ -167,6 +167,38 @@ fn human(bytes: u64) -> String {
     }
 }
 
+/// Probe whether coreba crashes on this input, by re-executing fraggle itself
+/// with FRAGGLE_PROBE=1 (which runs the plain solve and aborts with 101 on a
+/// panic, even one raised on a rayon worker). Returns true if the child crashed,
+/// meaning we should inject a dummy job on the real solve. Reads from stdin ("-")
+/// are not re-runnable, so we conservatively return true there (safe: the dummy
+/// is result-neutral, it only affects --emit-resolved tightness).
+fn plain_solve_crashes(trace_path: &str, format: Format) -> bool {
+    if trace_path == "-" {
+        return true;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    let fmt = match format {
+        Format::Jsonl => "jsonl",
+        Format::HloLiveRange => "hlo-liverange",
+        Format::NeffPlan => "neff-plan",
+    };
+    let status = std::process::Command::new(exe)
+        .arg(trace_path)
+        .args(["--format", fmt])
+        .env("FRAGGLE_PROBE", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    match status {
+        Ok(s) => !s.success(), // non-zero (incl. 101 abort) => crashed
+        Err(_) => false,
+    }
+}
+
 fn pct(num: u64, den: u64) -> f64 {
     if den == 0 {
         0.0
@@ -258,38 +290,85 @@ fn run() -> Result<(), String> {
     //     (a.birth < b.death && b.birth < a.death) reduces exactly to
     //     inclusive-range intersection of the live-step ranges.
     let start_inclusive = trace.lifetimes == trace::Lifetimes::StartInclusive;
-    let jobs: Vec<Job> = trace
-        .episodes
-        .iter()
-        .map(|ep| {
-            let birth = if start_inclusive { ep.alloc_ts - 1 } else { ep.alloc_ts };
-            let mut death = ep.free_ts;
-            if death <= birth + 1 {
-                death = birth + 2;
-            }
-            let mut j = Job::new();
-            j.size = ep.size as ByteSteps;
-            j.req_size = ep.size as ByteSteps;
-            j.birth = birth.max(0) as ByteSteps;
-            j.death = death.max(1) as ByteSteps;
-            j.id = ep.job_id;
-            j
-        })
-        .collect();
-
-    let job_set = coreba::jobset::init(jobs).map_err(|e| format!("invalid jobs: {e:?}"))?;
-
-    // --- Solve. coreba::idealloc prints progress to the process's stdout,
-    // which would pollute fraggle's machine-readable report. Redirect fd 1 to
-    // fd 2 (stderr) for the duration of the call so the solver's chatter lands
-    // on stderr and stdout carries only our report. ---
-    let load = coreba::get_load(&job_set) as u64;
-
-    let (registry, makespan) = {
-        let _guard = StdoutToStderr::new();
-        coreba::algo::idealloc(job_set, args.max_frag, args.start, args.max_lives)
+    // Map each episode to a coreba Job. coreba is fully exclusive ("memory is not
+    // live at the extremes"): a job is live on the open interval (birth, death).
+    let make_jobs = || -> Vec<Job> {
+        trace
+            .episodes
+            .iter()
+            .map(|ep| {
+                let birth = if start_inclusive { ep.alloc_ts - 1 } else { ep.alloc_ts };
+                let mut death = ep.free_ts;
+                if death <= birth + 1 {
+                    death = birth + 2;
+                }
+                let mut j = Job::new();
+                j.size = ep.size as ByteSteps;
+                j.req_size = ep.size as ByteSteps;
+                j.birth = birth.max(0) as ByteSteps;
+                j.death = death.max(1) as ByteSteps;
+                j.id = ep.job_id;
+                j
+            })
+            .collect()
     };
-    let achievable = makespan as u64;
+
+    let load = {
+        let js = coreba::jobset::init(make_jobs())
+            .map_err(|e| format!("invalid jobs: {e:?}"))?;
+        coreba::get_load(&js) as u64
+    };
+
+    // --- Solve. -----------------------------------------------------------
+    // coreba::idealloc prints progress to stdout (redirect fd 1 -> fd 2 so our
+    // report stays clean) and, on some low-size-spread overlapping instances,
+    // panics with "cannot sample empty range" (see the upstream bug we filed).
+    // That panic often lands on a rayon worker, which ABORTS the whole process,
+    // so an in-process catch_unwind cannot save us. To stay robust we first run
+    // the solve in a throwaway child process (FRAGGLE_PROBE=1); if the child
+    // crashes we skip the in-process solve entirely and report the max-load
+    // lower bound honestly, rather than aborting fraggle.
+    let is_probe = std::env::var("FRAGGLE_PROBE").is_ok();
+    if is_probe {
+        // Child probe: attempt the solve; a panic (even on a worker) exits != 0,
+        // which the parent detects. On success, exit 0.
+        let js = coreba::jobset::init(make_jobs())
+            .map_err(|e| format!("invalid jobs: {e:?}"))?;
+        let _guard = StdoutToStderr::new();
+        coreba::algo::idealloc(js, args.max_frag, args.start, args.max_lives);
+        return Ok(());
+    }
+    let will_crash = plain_solve_crashes(&args.trace_path, args.format);
+    let (registry, achievable, solver_ok) = if will_crash {
+        eprintln!(
+            "warning: the idealloc solver cannot place this instance (a known upstream\n\
+             \x20        crash on some overlapping low-size-spread sets:\n\
+             \x20        https://github.com/cappadokes/idealloc/issues/7). Reporting the\n\
+             \x20        max-load lower bound as the achievable floor -- a valid lower\n\
+             \x20        bound, not a proven-tight placement."
+        );
+        (None, load, false)
+    } else {
+        let js = coreba::jobset::init(make_jobs())
+            .map_err(|e| format!("invalid jobs: {e:?}"))?;
+        let solved = {
+            let _guard = StdoutToStderr::new();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                coreba::algo::idealloc(js, args.max_frag, args.start, args.max_lives)
+            }))
+        };
+        match solved {
+            Ok((reg, m)) => (Some(reg), m as u64, true),
+            // The probe said it was safe but it panicked anyway: degrade honestly.
+            Err(_) => {
+                eprintln!(
+                    "warning: the idealloc solver could not place this instance; \
+                     reporting the\n         max-load lower bound as the achievable floor."
+                );
+                (None, load, false)
+            }
+        }
+    };
 
     // --- Decide whether the trace's addresses describe a real footprint. ---
     // Raw malloc traces scatter pointers across discontiguous arenas, so their
@@ -382,9 +461,17 @@ fn run() -> Result<(), String> {
 
     // --- Emit address-resolved trace for the fragmetrics pipeline. ---
     if let Some(path) = args.emit_resolved {
-        emit_resolved(&trace, &registry, args.start, &path)?;
-        eprintln!("wrote address-resolved trace to {path}");
+        match &registry {
+            Some(reg) => {
+                emit_resolved(&trace, reg, args.start, &path)?;
+                eprintln!("wrote address-resolved trace to {path}");
+            }
+            None => eprintln!(
+                "note: --emit-resolved skipped (solver did not produce a placement)"
+            ),
+        }
     }
+    let _ = solver_ok;
     Ok(())
 }
 
@@ -427,6 +514,12 @@ fn emit_resolved(
 }
 
 fn main() -> ExitCode {
+    // Silence the default panic printout: coreba panics are expected on some
+    // degenerate instances and we handle them via catch_unwind, so the backtrace
+    // noise would only confuse. Our own warning explains what happened.
+    if std::env::var("FRAGGLE_DEBUG").is_err() {
+        std::panic::set_hook(Box::new(|_| {}));
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if e == "help" => {

@@ -121,6 +121,35 @@ needs lifetimes reconstructed for the placed buffer set, which is future work.
 > the compile with `--verbose debug` and detach it (`nohup … &`) so a dropped SSH
 > session doesn't kill it — the dir then survives for inspection.
 
+### Neuron eager / native-PyTorch traces (on device)
+
+For the *eager* (non-compiled) Neuron path there is no static plan, but the
+runtime knows the resident device buffers at any instant. `scripts/neuron_capture.py`
+polls `nrt_dump_device_allocation_info` (exported by `libnrt`) across execution
+steps and diffs consecutive snapshots by physical address into an alloc/free
+JSONL trace — run it on a Trainium/Inferentia host inside your torch-neuronx
+workload:
+
+```bash
+TRACE_OUT=trace.jsonl python scripts/neuron_capture.py   # emits fraggle JSONL
+fraggle trace.jsonl
+```
+
+Lifetimes are recovered at *poll granularity* (per `mark_step`), so this captures
+the step-level working set, not every transient sub-step allocation. The raw
+`addr` values are physical device addresses spanning multiple memory regions, so
+fraggle auto-ignores them and reports the achievable floor.
+
+### A note on the solver
+
+The vendored `coreba` solver panics on some overlapping, low-size-spread
+instances ([cappadokes/idealloc#7](https://github.com/cappadokes/idealloc/issues/7)) —
+and the panic can land on a worker thread and abort the process. fraggle guards
+against this: it runs the solve in a throwaway child process first, and if that
+crashes it reports the max-load lower bound (a valid floor) with a warning rather
+than crashing. A minimal reproducer for the upstream bug is in
+[`repro/coreba-empty-range/`](repro/coreba-empty-range).
+
 ## Measuring the fragmentation gap from traces
 
 The reason to run an *offline* solver on a *real* workload is to learn how much

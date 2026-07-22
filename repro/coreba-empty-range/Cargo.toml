@@ -1,0 +1,7 @@
+[package]
+name = "coreba-repro"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+coreba = { git = "https://github.com/cappadokes/idealloc", rev = "3b7eb67f234905ebccb90e252b220189770c9dcb" }
