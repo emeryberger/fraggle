@@ -8,3 +8,5 @@
 # tracer build output
 tracer/*.so
 tracer/*.dylib
+.neuron-samples/
+tracer/build/

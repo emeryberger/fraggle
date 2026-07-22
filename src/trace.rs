@@ -38,11 +38,25 @@ pub struct Episode {
     pub never_freed: bool,
 }
 
+/// Lifetime semantics of the episodes' (alloc_ts, free_ts) coordinates.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Lifetimes {
+    /// Live at alloc_ts, not at free_ts (a malloc request stream). Must be
+    /// shifted to exclusive before handing to the solver.
+    #[default]
+    StartInclusive,
+    /// Already exclusive: the source's own liveness per step, no shift needed
+    /// (e.g. a per-partition liveness report where step k lists exactly the
+    /// buffers live at k).
+    Exclusive,
+}
+
 #[derive(Default)]
 pub struct Trace {
     pub episodes: Vec<Episode>,
     pub last_ts: i64,
     pub any_addresses: bool,
+    pub lifetimes: Lifetimes,
 }
 
 /// Minimal, dependency-free scan for a top-level field in one flat JSON object
