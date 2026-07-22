@@ -17,10 +17,11 @@
 //! The achievable figure is produced by the authors' reference idealloc solver
 //! (the `coreba` crate), called directly.
 
+mod hlo;
 mod trace;
 
 use std::fs::File;
-use std::io::{BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::process::ExitCode;
 
 use coreba::{ByteSteps, Job};
@@ -60,9 +61,19 @@ impl Drop for StdoutToStderr {
     }
 }
 
+/// Input trace format.
+#[derive(Clone, Copy, PartialEq)]
+enum Format {
+    /// fragmetrics JSONL alloc/free stream (default).
+    Jsonl,
+    /// Neuron `LiveRangeReport_PostHloPart.txt` (whole-graph HLO liveness).
+    HloLiveRange,
+}
+
 /// Parsed command line.
 struct Args {
     trace_path: String,
+    format: Format,
     max_frag: f64,
     start: ByteSteps,
     max_lives: u32,
@@ -73,6 +84,7 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         trace_path: String::new(),
+        format: Format::Jsonl,
         max_frag: 1.0,
         // One iteration: extra iterations rarely improve the gap, so a single
         // box-unbox-place pass is the right cost/quality point (see README).
@@ -91,6 +103,13 @@ fn parse_args() -> Result<Args, String> {
             "-l" | "--max-lives" => a.max_lives = want("-l")?.parse().map_err(|_| "bad -l")?,
             "-f" | "--max-frag" => a.max_frag = want("-f")?.parse().map_err(|_| "bad -f")?,
             "--start" => a.start = want("--start")?.parse().map_err(|_| "bad --start")?,
+            "--format" => {
+                a.format = match want("--format")?.as_str() {
+                    "jsonl" => Format::Jsonl,
+                    "hlo-liverange" | "hlo" => Format::HloLiveRange,
+                    other => return Err(format!("unknown --format {other:?} (jsonl | hlo-liverange)")),
+                }
+            }
             "--emit-resolved" => a.emit_resolved = Some(want("--emit-resolved")?),
             "--ignore-addresses" => a.ignore_addresses = true,
             "-h" | "--help" => return Err("help".into()),
@@ -111,9 +130,13 @@ fn parse_args() -> Result<Args, String> {
 
 fn usage() {
     eprintln!(
-        "usage: fraggle TRACE.jsonl [-l ITERS] [-f MAXFRAG] [--start ADDR]\n\
-         \x20                          [--ignore-addresses] [--emit-resolved OUT.jsonl]\n\
+        "usage: fraggle TRACE [-l ITERS] [-f MAXFRAG] [--start ADDR]\n\
+         \x20                     [--format jsonl|hlo-liverange] [--ignore-addresses]\n\
+         \x20                     [--emit-resolved OUT.jsonl]\n\
          \x20 reads '-' as stdin. Reports achieved vs achievable fragmentation.\n\
+         \x20 --format FMT   input format (default jsonl):\n\
+         \x20                  jsonl         fragmetrics alloc/free JSONL stream\n\
+         \x20                  hlo-liverange Neuron LiveRangeReport_PostHloPart.txt\n\
          \x20 -l ITERS      box-unbox-place iterations (default 1; more rarely helps)\n\
          \x20 -f MAXFRAG    early-stop makespan/load ratio (default 1.0)\n\
          \x20 --ignore-addresses   ignore any addr fields; report achievable floor only\n\
@@ -148,13 +171,19 @@ fn pct(num: u64, den: u64) -> f64 {
 fn run() -> Result<(), String> {
     let args = parse_args()?;
 
-    // --- Ingest ---
+    // --- Ingest (parser chosen by --format) ---
+    let parse = |r: Box<dyn BufRead>| -> Result<trace::Trace, String> {
+        match args.format {
+            Format::Jsonl => trace::parse_jsonl(r),
+            Format::HloLiveRange => hlo::parse_live_range_report(r),
+        }
+    };
     let trace = if args.trace_path == "-" {
-        trace::parse_jsonl(BufReader::new(std::io::stdin().lock()))?
+        parse(Box::new(BufReader::new(std::io::stdin().lock())))?
     } else {
         let f = File::open(&args.trace_path)
             .map_err(|e| format!("cannot open {}: {e}", args.trace_path))?;
-        trace::parse_jsonl(BufReader::new(f))?
+        parse(Box::new(BufReader::new(f)))?
     };
 
     if trace.episodes.is_empty() {
@@ -162,15 +191,22 @@ fn run() -> Result<(), String> {
     }
 
     // --- Build the solver's JobSet directly from episodes. ---
-    // The JSONL schema is start-inclusive / end-exclusive (an object is live at
-    // its alloc instant, not at its free instant). coreba is fully exclusive
-    // ("memory is not live at the extremes"), so shift birth left by one. Guard
-    // against zero-length lifetimes so every job satisfies birth < death.
+    // coreba is fully exclusive ("memory is not live at the extremes"): a job is
+    // live on the open interval (birth, death). We map each episode so the
+    // solver's overlap test matches the source's real conflict relation:
+    //
+    //   StartInclusive (a malloc request stream, live at alloc_ts): shift birth
+    //     left by one so the object is live from alloc_ts onward.
+    //   Exclusive (a per-step liveness report where alloc_ts=first live step and
+    //     free_ts=last+1): use the coordinates as-is. Then coreba's overlap
+    //     (a.birth < b.death && b.birth < a.death) reduces exactly to
+    //     inclusive-range intersection of the live-step ranges.
+    let start_inclusive = trace.lifetimes == trace::Lifetimes::StartInclusive;
     let jobs: Vec<Job> = trace
         .episodes
         .iter()
         .map(|ep| {
-            let birth = ep.alloc_ts - 1;
+            let birth = if start_inclusive { ep.alloc_ts - 1 } else { ep.alloc_ts };
             let mut death = ep.free_ts;
             if death <= birth + 1 {
                 death = birth + 2;

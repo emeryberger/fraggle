@@ -66,6 +66,38 @@ have been?"*. alloc8 is located from a sibling `../alloc8` checkout or fetched
 
 [alloc8]: https://github.com/emeryberger/alloc8
 
+## Neuron / XLA HLO graphs
+
+For a deep-learning graph compiled by AWS Neuron, the achievable footprint can be
+measured directly from the compiler's whole-graph liveness plan — no runtime
+tracing needed, because the compiler already computes every buffer's size and
+lifetime ahead of time.
+
+`neuronx-cc` emits a `LiveRangeReport_PostHloPart.txt` in its intermediate
+directory (`~/neuronxcc-<rand>/`) listing, per logical schedule step, which
+tensors are live and how big each is. Point fraggle at it:
+
+```bash
+fraggle LiveRangeReport_PostHloPart.txt --format hlo-liverange
+```
+
+```
+fraggle gap report
+  episodes:         1022
+  L (max load):     4.34 GiB        theoretical floor
+  achievable:       4.34 GiB        idealloc, non-moving   (frag 0.00% over L)
+```
+
+This reports the **achievable** footprint at HLO-tensor granularity (lifetimes in
+logical schedule-step units, per the compiler's own liveness). The report carries
+no offsets, so it does not yet give Neuron's *achieved* footprint — extracting the
+compiler's chosen offsets (from its post-allocation plan / the NEFF) to close the
+full gap is a work in progress.
+
+> The intermediate directory is normally cleaned up on exit; to retain it, run
+> the compile with `--verbose debug` and detach it (`nohup … &`) so a dropped SSH
+> session doesn't kill it — the dir then survives for inspection.
+
 ## Measuring the fragmentation gap from traces
 
 The reason to run an *offline* solver on a *real* workload is to learn how much
@@ -129,6 +161,7 @@ drops straight into the existing F(S)-curve and heap-layout figures.
 
 | Flag | Meaning |
 |---|---|
+| `--format FMT` | input format: `jsonl` (default) or `hlo-liverange` |
 | `-l ITERS` | box-unbox-place iterations (default 1; more rarely helps) |
 | `-f MAXFRAG` | early-stop makespan/load ratio (default 1.0 = stop only on zero-frag) |
 | `--start ADDR` | base address to which offsets are relative |
@@ -164,8 +197,9 @@ trace.jsonl ──▶ fraggle (Rust)
 ```
 Cargo.toml     pins the coreba solver as a git dependency
 src/
-  main.rs      CLI: JSONL in, gap report + resolved-trace out; calls coreba
+  main.rs      CLI: trace in (JSONL or HLO), gap report + resolved-trace out
   trace.rs     JSONL parser, episode recovery, achieved-footprint extraction
+  hlo.rs       Neuron LiveRangeReport parser -> episodes (achievable from a graph)
 tests/
   gap.rs       end-to-end gap-measurement tests against the real solver
 tracer/
