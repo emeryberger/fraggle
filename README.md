@@ -34,29 +34,37 @@ rustc ≥ 1.82) and network access on the first build to fetch `coreba`.
 
 ## Capturing a trace
 
-fraggle ships a zero-dependency malloc tracer in [`tracer/`](tracer). It builds
-out of the box and interposes on a program's allocator to record a JSONL trace:
+fraggle ships an allocation tracer in [`tracer/`](tracer), built on
+[alloc8] — the Hoard/DieHard/Scalene-lineage interposition library. Using alloc8
+(rather than a hand-rolled `malloc` shim) means the tracer captures the
+**complete** allocation surface, including C++ `operator new`/`operator delete`
+and the C++17 aligned/sized variants. That matters for real workloads: a
+malloc-only shim silently drops every `new`, which for a C++ program like
+PyTorch would undercount most allocations and produce a wrong trace.
 
 ```bash
-cd tracer && make                         # -> libfragtrace.{so,dylib}
+cmake -S tracer -B tracer/build && cmake --build tracer/build   # -> libfragtrace.{so,dylib}
 
 # Linux
-FRAGTRACE_OUT=app.jsonl LD_PRELOAD=./tracer/libfragtrace.so ./your_app
+FRAGTRACE_OUT=app.jsonl LD_PRELOAD=tracer/build/libfragtrace.so ./your_app
 # macOS
-FRAGTRACE_OUT=app.jsonl DYLD_INSERT_LIBRARIES=./tracer/libfragtrace.dylib ./your_app
+FRAGTRACE_OUT=app.jsonl DYLD_INSERT_LIBRARIES=tracer/build/libfragtrace.dylib ./your_app
 
 fraggle app.jsonl                         # measure the gap
 ```
 
-The tracer records the *request stream* (every `malloc`/`calloc`/`realloc`/
-`posix_memalign`/`free`), which is exactly what fraggle needs to compute the
-achievable footprint. It writes raw heap pointers in the `addr` field, but those
-scatter across discontiguous allocator arenas and do **not** describe a single
-contiguous footprint — so fraggle auto-detects this and reports the achievable
-floor only (the real allocator's own footprint isn't recoverable from the
-request stream; use its internal stats, e.g. `mi_stats_print` / jemalloc
-`stats.*`, for that). The malloc tracer's value is capturing a realistic
-workload to ask *"how small could this have been?"*.
+The tracer records the *request stream* — every allocation/free, with the
+*actual reserved size* (via `malloc_usable_size` / `malloc_size`). It writes raw
+heap pointers in the `addr` field, but those scatter across discontiguous
+allocator arenas and do **not** describe a single contiguous footprint — so
+fraggle auto-detects this and reports the achievable floor only. (The real
+allocator's own footprint isn't recoverable from the request stream; use its
+internal stats, e.g. `mi_stats_print` / jemalloc `stats.*`, for that.) The
+tracer's value is capturing a realistic workload to ask *"how small could this
+have been?"*. alloc8 is located from a sibling `../alloc8` checkout or fetched
+(pinned); override with `-DALLOC8_TAG=<sha>`.
+
+[alloc8]: https://github.com/emeryberger/alloc8
 
 ## Measuring the fragmentation gap from traces
 
@@ -161,8 +169,8 @@ src/
 tests/
   gap.rs       end-to-end gap-measurement tests against the real solver
 tracer/
-  fragtrace.c  zero-dependency malloc-interposition tracer (LD_PRELOAD/DYLD)
-  Makefile     `make` builds the shared lib; `make test` runs a smoke test
+  fragtrace.cpp   alloc8-based tracing allocator (captures malloc AND operator new)
+  CMakeLists.txt  builds libfragtrace.{so,dylib}; vendors alloc8
 ```
 
 > **On the solver.** fraggle deliberately does not reimplement the boxing
