@@ -89,10 +89,33 @@ fraggle gap report
 ```
 
 This reports the **achievable** footprint at HLO-tensor granularity (lifetimes in
-logical schedule-step units, per the compiler's own liveness). The report carries
-no offsets, so it does not yet give Neuron's *achieved* footprint — extracting the
-compiler's chosen offsets (from its post-allocation plan / the NEFF) to close the
-full gap is a work in progress.
+logical schedule-step units, per the compiler's own liveness).
+
+### Neuron's *achieved* placement (from the NEFF)
+
+Neuron bakes the final DRAM layout into the compiled NEFF. Extract it and report
+what the allocator actually achieved:
+
+```bash
+python3 scripts/neff_defjson.py model.neff -o def.json   # needs a Neuron venv
+fraggle def.json --format neff-plan
+```
+
+```
+fraggle NEFF plan report
+  placed buffers:   12711
+  achieved:         7.06 GiB        Neuron's DRAM footprint (peak offset+size)
+  sum of sizes:     19.05 GiB       total bytes requested across the schedule
+  address reuse:    2.70x           the allocator packs 2.70x its footprint
+```
+
+The `def.json` gives each buffer's size and DRAM offset — so the achieved
+footprint and how aggressively Neuron reuses addresses are exact. It does **not**
+carry per-buffer lifetimes, so idealloc cannot re-pack these buffers for a like-
+for-like achievable figure from this file. The HLO liveness report and the NEFF
+plan are **different buffer granularities** (1k HLO tensors vs. ~13k post-fusion/
+spill buffers), so their numbers are not directly subtractable — closing that gap
+needs lifetimes reconstructed for the placed buffer set, which is future work.
 
 > The intermediate directory is normally cleaned up on exit; to retain it, run
 > the compile with `--verbose debug` and detach it (`nohup … &`) so a dropped SSH
@@ -161,7 +184,7 @@ drops straight into the existing F(S)-curve and heap-layout figures.
 
 | Flag | Meaning |
 |---|---|
-| `--format FMT` | input format: `jsonl` (default) or `hlo-liverange` |
+| `--format FMT` | input format: `jsonl` (default), `hlo-liverange`, or `neff-plan` |
 | `-l ITERS` | box-unbox-place iterations (default 1; more rarely helps) |
 | `-f MAXFRAG` | early-stop makespan/load ratio (default 1.0 = stop only on zero-frag) |
 | `--start ADDR` | base address to which offsets are relative |
@@ -197,11 +220,15 @@ trace.jsonl ──▶ fraggle (Rust)
 ```
 Cargo.toml     pins the coreba solver as a git dependency
 src/
-  main.rs      CLI: trace in (JSONL or HLO), gap report + resolved-trace out
+  main.rs      CLI: trace in (JSONL/HLO/NEFF), gap report + resolved-trace out
   trace.rs     JSONL parser, episode recovery, achieved-footprint extraction
   hlo.rs       Neuron LiveRangeReport parser -> episodes (achievable from a graph)
+  neff.rs      Neuron NEFF def.json reader -> achieved footprint + address reuse
+scripts/
+  neff_defjson.py  extract def.json from a compiled .neff (NeffInfo wrapper)
 tests/
   gap.rs       end-to-end gap-measurement tests against the real solver
+  hlo.rs / neff.rs  format-adapter tests
 tracer/
   fragtrace.cpp   alloc8-based tracing allocator (captures malloc AND operator new)
   CMakeLists.txt  builds libfragtrace.{so,dylib}; vendors alloc8

@@ -18,6 +18,7 @@
 //! (the `coreba` crate), called directly.
 
 mod hlo;
+mod neff;
 mod trace;
 
 use std::fs::File;
@@ -68,6 +69,8 @@ enum Format {
     Jsonl,
     /// Neuron `LiveRangeReport_PostHloPart.txt` (whole-graph HLO liveness).
     HloLiveRange,
+    /// Neuron NEFF `def.json` (achieved DRAM placement; no lifetimes).
+    NeffPlan,
 }
 
 /// Parsed command line.
@@ -107,7 +110,10 @@ fn parse_args() -> Result<Args, String> {
                 a.format = match want("--format")?.as_str() {
                     "jsonl" => Format::Jsonl,
                     "hlo-liverange" | "hlo" => Format::HloLiveRange,
-                    other => return Err(format!("unknown --format {other:?} (jsonl | hlo-liverange)")),
+                    "neff-plan" | "neff" => Format::NeffPlan,
+                    other => return Err(format!(
+                        "unknown --format {other:?} (jsonl | hlo-liverange | neff-plan)"
+                    )),
                 }
             }
             "--emit-resolved" => a.emit_resolved = Some(want("--emit-resolved")?),
@@ -137,6 +143,7 @@ fn usage() {
          \x20 --format FMT   input format (default jsonl):\n\
          \x20                  jsonl         fragmetrics alloc/free JSONL stream\n\
          \x20                  hlo-liverange Neuron LiveRangeReport_PostHloPart.txt\n\
+         \x20                  neff-plan     Neuron NEFF def.json (achieved placement)\n\
          \x20 -l ITERS      box-unbox-place iterations (default 1; more rarely helps)\n\
          \x20 -f MAXFRAG    early-stop makespan/load ratio (default 1.0)\n\
          \x20 --ignore-addresses   ignore any addr fields; report achievable floor only\n\
@@ -168,14 +175,63 @@ fn pct(num: u64, den: u64) -> f64 {
     }
 }
 
+/// Report Neuron's achieved DRAM placement from a NEFF `def.json`.
+fn report_neff_plan(args: &Args) -> Result<(), String> {
+    let plan = if args.trace_path == "-" {
+        neff::parse_def_json(std::io::stdin().lock())?
+    } else {
+        let f = File::open(&args.trace_path)
+            .map_err(|e| format!("cannot open {}: {e}", args.trace_path))?;
+        neff::parse_def_json(BufReader::new(f))?
+    };
+    let out = std::io::stdout();
+    let mut o = out.lock();
+    let _ = writeln!(o, "fraggle NEFF plan report");
+    let _ = writeln!(o, "  source:           {}", args.trace_path);
+    let _ = writeln!(o, "  placed buffers:   {}", plan.placed);
+    let _ = writeln!(o);
+    let _ = writeln!(
+        o,
+        "  achieved:         {:<14}  Neuron's DRAM footprint (peak offset+size)",
+        human(plan.footprint)
+    );
+    let _ = writeln!(
+        o,
+        "  sum of sizes:     {:<14}  total bytes requested across the schedule",
+        human(plan.total_size)
+    );
+    let _ = writeln!(
+        o,
+        "  address reuse:    {:.2}x          the allocator packs {:.2}x its footprint",
+        plan.reuse_factor(),
+        plan.reuse_factor()
+    );
+    let _ = writeln!(o);
+    let _ = writeln!(
+        o,
+        "  note: def.json carries offsets + sizes but no per-buffer lifetimes,\n   \
+         so the achievable footprint cannot be re-solved from this file. Use the\n   \
+         HLO LiveRangeReport (--format hlo-liverange) for achievable; the two are\n   \
+         different buffer granularities and are not directly comparable."
+    );
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args = parse_args()?;
+
+    // --- NEFF plan: a distinct report (achieved footprint + packing density);
+    // no lifetimes, so nothing to solve. Handle it and return. ---
+    if args.format == Format::NeffPlan {
+        return report_neff_plan(&args);
+    }
 
     // --- Ingest (parser chosen by --format) ---
     let parse = |r: Box<dyn BufRead>| -> Result<trace::Trace, String> {
         match args.format {
             Format::Jsonl => trace::parse_jsonl(r),
             Format::HloLiveRange => hlo::parse_live_range_report(r),
+            Format::NeffPlan => unreachable!("handled above"),
         }
     };
     let trace = if args.trace_path == "-" {
