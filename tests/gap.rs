@@ -114,6 +114,30 @@ fn rejects_malformed_trace() {
 }
 
 #[test]
+fn survives_coreba_crash_instance() {
+    // Many overlapping buffers with a wide but coarse size spread trigger an
+    // upstream coreba panic ("cannot sample empty range"), which can abort on a
+    // rayon worker. fraggle must NOT crash: it should detect this via its child
+    // probe and report the max-load lower bound with a clear warning.
+    // Sizes chosen to mirror the real device trace that first exposed this.
+    let mut trace = String::new();
+    for id in 1..=40 {
+        let size = if id % 2 == 0 { 16 * 1024 * 1024 } else { 32 * 1024 * 1024 };
+        trace.push_str(&format!(
+            "{{\"ts\":0,\"op\":\"alloc\",\"id\":{id},\"size\":{size}}}\n"
+        ));
+    }
+    let t = temp_trace("crashy", &trace);
+    let (stdout, ok) = run_fraggle(&[t.to_str().unwrap()]);
+    // fraggle itself must exit cleanly (0), never propagate the abort.
+    assert!(ok, "fraggle must not crash on a coreba-panic instance; stdout:\n{stdout}");
+    assert!(stdout.contains("fraggle gap report"), "expected a report:\n{stdout}");
+    assert!(stdout.contains("L (max load):"), "expected max load:\n{stdout}");
+    // The achievable line is still present (reported as the load lower bound).
+    assert!(stdout.contains("achievable:"), "expected achievable line:\n{stdout}");
+}
+
+#[test]
 fn ignore_addresses_flag_suppresses_achieved() {
     let trace = temp_trace(
         "ignore",
