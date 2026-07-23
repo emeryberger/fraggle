@@ -99,6 +99,33 @@ python3 scripts/torch_snapshot.py snapshot.pickle --segments -o segments.jsonl
 fraggle segments.jsonl
 ```
 
+### Worked example: Llama3 8B FSDP
+
+A real memory snapshot from a Llama3 8B FSDP training step (254,040 trace events;
+86,164 tensor allocations) run through both modes:
+
+```
+                        achieved    achievable   avoidable gap
+  --allocs  (per-tensor placement)  18.42 GiB    12.34 GiB    6.08 GiB (33%)
+  --segments (reserved pool)        16.53 GiB    14.94 GiB    1.59 GiB (9.6%)
+```
+
+Two things stand out. First, **achievable equals the max load exactly** (0%
+unavoidable fragmentation) in both modes — the workload's tensor lifetimes are
+perfectly packable, so *every* byte of the gap is placement waste, none is
+intrinsic. Second, the two modes answer different questions and both are honest:
+
+- **`--segments` (9.6%)** is the apples-to-apples match to the allocator's
+  reserved footprint — "given the pool segments it reserved from the driver, how
+  much was avoidable?" This is the defensible headline number. (Cross-check: the
+  snapshot's own `segments` sum to 16.05 GiB reserved vs. only 4.11 GiB *active*
+  at dump time — the caching allocator holds ~4× its live data, which is why the
+  reservation timeline, not any single snapshot, is what to measure.)
+- **`--allocs` (33%)** is the looser per-tensor notion: it treats each tensor's
+  allocator address as its placement, which overstates reservation (the allocator
+  hands out addresses *inside* pre-reserved segments). Useful as an upper bound on
+  placement headroom, not as the reserved-footprint gap.
+
 ## Neuron / XLA HLO graphs
 
 For a deep-learning graph compiled by AWS Neuron, the achievable footprint can be
