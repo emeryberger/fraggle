@@ -66,6 +66,66 @@ have been?"*. alloc8 is located from a sibling `../alloc8` checkout or fetched
 
 [alloc8]: https://github.com/emeryberger/alloc8
 
+## PyTorch memory-snapshot traces
+
+PyTorch's built-in memory-history facility (`torch.cuda.memory._record_memory_history()` + `_dump_snapshot()`)
+produces a pickle with a `device_traces` field: a sequence of alloc/free events
+with addresses, sizes, and stack frames — exactly the caching-allocator layer
+where fragmentation happens. **This is the ideal input for fraggle** on any
+PyTorch-based workload (CUDA, XLA/Neuron, etc.).
+
+Convert the pickle to fraggle's JSONL, then measure the gap:
+
+```bash
+python3 scripts/torch_snapshot.py snapshot.pickle -o trace.jsonl
+fraggle trace.jsonl
+```
+
+The converter pairs `alloc` → `free_completed` events by address into the
+`{ts, op, id, size, addr}` stream fraggle consumes. The addresses are the
+*allocator's own addresses* within a single contiguous pool, so they produce
+a meaningful **achieved** footprint and a real gap.
+
+Two modes:
+- `--allocs` (default) — individual tensor allocations. The gap measures whether
+  the allocator could have *placed* tensors better within its reserved pool.
+- `--segments` — the allocator's reserved segments (the pool-level "how much did
+  we hold from the driver"). The gap measures whether the allocator needed to
+  *reserve* that much, given the actual alloc/free lifetimes.
+
+```bash
+# segment-level gap (matches torch-native-allocation.md's reserved/span metric)
+python3 scripts/torch_snapshot.py snapshot.pickle --segments -o segments.jsonl
+fraggle segments.jsonl
+```
+
+### Worked example: Llama3 8B FSDP
+
+A real memory snapshot from a Llama3 8B FSDP training step (254,040 trace events;
+86,164 tensor allocations) run through both modes:
+
+```
+                        achieved    achievable   avoidable gap
+  --allocs  (per-tensor placement)  18.42 GiB    12.34 GiB    6.08 GiB (33%)
+  --segments (reserved pool)        16.53 GiB    14.94 GiB    1.59 GiB (9.6%)
+```
+
+Two things stand out. First, **achievable equals the max load exactly** (0%
+unavoidable fragmentation) in both modes — the workload's tensor lifetimes are
+perfectly packable, so *every* byte of the gap is placement waste, none is
+intrinsic. Second, the two modes answer different questions and both are honest:
+
+- **`--segments` (9.6%)** is the apples-to-apples match to the allocator's
+  reserved footprint — "given the pool segments it reserved from the driver, how
+  much was avoidable?" This is the defensible headline number. (Cross-check: the
+  snapshot's own `segments` sum to 16.05 GiB reserved vs. only 4.11 GiB *active*
+  at dump time — the caching allocator holds ~4× its live data, which is why the
+  reservation timeline, not any single snapshot, is what to measure.)
+- **`--allocs` (33%)** is the looser per-tensor notion: it treats each tensor's
+  allocator address as its placement, which overstates reservation (the allocator
+  hands out addresses *inside* pre-reserved segments). Useful as an upper bound on
+  placement headroom, not as the reserved-footprint gap.
+
 ## Neuron / XLA HLO graphs
 
 For a deep-learning graph compiled by AWS Neuron, the achievable footprint can be
@@ -254,7 +314,9 @@ src/
   hlo.rs       Neuron LiveRangeReport parser -> episodes (achievable from a graph)
   neff.rs      Neuron NEFF def.json reader -> achieved footprint + address reuse
 scripts/
-  neff_defjson.py  extract def.json from a compiled .neff (NeffInfo wrapper)
+  torch_snapshot.py  convert a PyTorch memory-snapshot pickle to fraggle JSONL
+  neff_defjson.py    extract def.json from a compiled .neff (NeffInfo wrapper)
+  neuron_capture.py  poll libnrt for on-device eager traces (Trainium/Inf)
 tests/
   gap.rs       end-to-end gap-measurement tests against the real solver
   hlo.rs / neff.rs  format-adapter tests
